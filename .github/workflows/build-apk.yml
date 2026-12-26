@@ -1,27 +1,79 @@
-name: Build Test Yourself APK
+name: Build & Release Test Yourself APK
 
 on:
   push:
     branches:
       - main
+    tags:
+      - "v*"
   workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Publish or update a GitHub Release with the versioned APK"
+        required: false
+        type: boolean
+        default: true
+      prerelease:
+        description: "Mark the GitHub Release as a pre-release"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  build-debug-apk:
-    name: Test & Build Debug APK
+  build-and-release-apk:
+    name: Test, Build & Release APK
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read app version metadata from Gradle
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          gradle = pathlib.Path("app/build.gradle.kts").read_text(encoding="utf-8")
+          m_name = re.search(r'versionName\s*=\s*"([^"]+)"', gradle)
+          m_code = re.search(r'versionCode\s*=\s*(\d+)', gradle)
+          if not m_name or not m_code:
+              raise SystemExit("Could not read versionName/versionCode from app/build.gradle.kts")
+
+          version_name = m_name.group(1).strip()
+          version_code = m_code.group(1).strip()
+
+          if os.environ.get("REF_TYPE") == "tag" and os.environ.get("REF_NAME", "").startswith("v"):
+              tag_name = os.environ["REF_NAME"]
+          else:
+              tag_name = f"v{version_name}"
+
+          apk_file_name = f"Test-Yourself-v{version_name}-build{version_code}.apk"
+          artifact_name = f"Test-Yourself-v{version_name}-build{version_code}-APK"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version_name={version_name}\n")
+              out.write(f"version_code={version_code}\n")
+              out.write(f"tag_name={tag_name}\n")
+              out.write(f"apk_file_name={apk_file_name}\n")
+              out.write(f"artifact_name={artifact_name}\n")
+
+          print(f"Resolved version: {version_name} (build {version_code}), tag={tag_name}, apk={apk_file_name}")
+          PY
 
       - name: Set up JDK 21 (Temurin)
         uses: actions/setup-java@v4
@@ -66,25 +118,113 @@ jobs:
       - name: Build debug APK
         run: ./gradlew :app:assembleDebug --stacktrace
 
-      - name: Verify debug APK exists
+      - name: Rename versioned APK and generate SHA-256 checksum
+        env:
+          APK_FILE_NAME: ${{ steps.version.outputs.apk_file_name }}
         run: |
-          ls -lh app/build/outputs/apk/debug/app-debug.apk
+          SOURCE_APK="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$SOURCE_APK" ]; then
+            echo "Expected APK not found at $SOURCE_APK" >&2
+            exit 1
+          fi
+          mkdir -p dist
+          cp "$SOURCE_APK" "dist/${APK_FILE_NAME}"
+          (cd dist && sha256sum "${APK_FILE_NAME}" > "${APK_FILE_NAME}.sha256")
+          ls -lh dist/
+          cat "dist/${APK_FILE_NAME}.sha256"
+
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          TAG_NAME: ${{ steps.version.outputs.tag_name }}
+          APK_FILE_NAME: ${{ steps.version.outputs.apk_file_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          version_name = os.environ["VERSION_NAME"]
+          version_code = os.environ["VERSION_CODE"]
+          tag_name = os.environ["TAG_NAME"]
+          apk_file_name = os.environ["APK_FILE_NAME"]
+          commit_sha = os.environ["COMMIT_SHA"][:7]
+
+          checksum_path = pathlib.Path(f"dist/{apk_file_name}.sha256")
+          sha256 = checksum_path.read_text(encoding="utf-8").strip().split()[0] if checksum_path.exists() else "unavailable"
+
+          changelog_path = pathlib.Path("CHANGELOG.md")
+          notes = ""
+          if changelog_path.exists():
+              text = changelog_path.read_text(encoding="utf-8")
+              pattern = rf"(?ms)^## \[{re.escape(version_name)}\][^\n]*\n(.*?)(?=^## \[|\Z)"
+              match = re.search(pattern, text)
+              if match:
+                  notes = match.group(1).strip()
+              else:
+                  # Fallback to the most recent versioned section
+                  latest = re.search(r"(?ms)^## \[[^\]]+\][^\n]*\n(.*?)(?=^## \[|\Z)", text)
+                  if latest:
+                      notes = latest.group(1).strip()
+
+          if not notes:
+              notes = f"Automated debug build for **{tag_name}** (commit `{commit_sha}`)."
+
+          apk_size_mb = pathlib.Path(f"dist/{apk_file_name}").stat().st_size / (1024 * 1024)
+
+          body = "\n".join([
+              f"## Test Yourself {tag_name} (Build {version_code})",
+              "",
+              notes,
+              "",
+              "---",
+              "### Build Information",
+              f"- **APK File:** `{apk_file_name}` ({apk_size_mb:.1f} MB)",
+              f"- **Version:** `{version_name}` (`versionCode = {version_code}`)",
+              f"- **Commit:** `{commit_sha}`",
+              f"- **SHA-256:** `{sha256}`",
+              "- **Build Type:** Debug-signed APK (installable directly on Android; no Play Store key required)",
+          ]) + "\n"
+
+          out_path = pathlib.Path("dist/RELEASE_NOTES.md")
+          out_path.write_text(body, encoding="utf-8")
+          print(body)
+          PY
 
       - name: Upload unit test report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Test-Yourself-Unit-Test-Reports
+          name: Test-Yourself-Unit-Test-Reports-${{ steps.version.outputs.tag_name }}
           path: |
             app/build/reports/tests/testDebugUnitTest/
             app/build/test-results/testDebugUnitTest/
           if-no-files-found: ignore
           retention-days: 14
 
-      - name: Upload Debug APK artifact
+      - name: Upload versioned APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Test-Yourself-Debug-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: ${{ steps.version.outputs.artifact_name }}
+          path: |
+            dist/${{ steps.version.outputs.apk_file_name }}
+            dist/${{ steps.version.outputs.apk_file_name }}.sha256
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish GitHub Release
+        if: >-
+          (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) ||
+          (github.event_name == 'workflow_dispatch' && inputs.create_release)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag_name }}
+          name: Test Yourself ${{ steps.version.outputs.tag_name }} (build ${{ steps.version.outputs.version_code }})
+          body_path: dist/RELEASE_NOTES.md
+          draft: false
+          prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease || false }}
+          make_latest: ${{ (github.event_name == 'workflow_dispatch' && inputs.prerelease) && 'false' || 'true' }}
+          files: |
+            dist/${{ steps.version.outputs.apk_file_name }}
+            dist/${{ steps.version.outputs.apk_file_name }}.sha256
+          fail_on_unmatched_files: true
