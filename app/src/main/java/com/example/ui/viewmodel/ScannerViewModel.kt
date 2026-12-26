@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.File
 
 data class ScannerUiState(
     val originalBitmap: Bitmap? = null,
@@ -28,6 +29,7 @@ data class ScannerUiState(
     val pdfUri: Uri? = null,
     val pdfPageCount: Int = 0,
     val pdfPageIndex: Int = 0,
+    val isLoadingImage: Boolean = false,
     val isCropMode: Boolean = false,
     val cropRect: CropRect = CropRect(),
     val isExtractingOcr: Boolean = false,
@@ -53,10 +55,92 @@ class ScannerViewModel(
     private val _uiState = MutableStateFlow(ScannerUiState())
     val uiState: StateFlow<ScannerUiState> = _uiState.asStateFlow()
 
-    fun loadImageFromUri(context: Context, uri: Uri, sourceLabel: String) {
+    private var pendingCameraFile: File? = null
+    private var pendingCameraUri: Uri? = null
+
+    fun setPendingCameraTarget(file: File, uri: Uri) {
+        pendingCameraFile = file
+        pendingCameraUri = uri
+    }
+
+    fun clearPendingCameraTarget() {
+        pendingCameraFile = null
+        pendingCameraUri = null
+    }
+
+    fun loadCapturedCameraImage(context: Context) {
+        val file = pendingCameraFile
+        val uri = pendingCameraUri
+        val appContext = context.applicationContext
+        if (file == null && uri == null) {
+            _uiState.update {
+                it.copy(
+                    isLoadingImage = false,
+                    infoMessage = null,
+                    errorMessage = "Could not recover the captured camera photo. Please try taking it again."
+                )
+            }
+            return
+        }
+
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
+                    isLoadingImage = true,
+                    errorMessage = null,
+                    infoMessage = "Loading camera photo...",
+                    pdfUri = null,
+                    pdfPageCount = 0,
+                    pdfPageIndex = 0,
+                    isCropMode = false,
+                    cropRect = CropRect()
+                )
+            }
+            runCatching { ImageProcessor.loadCameraCaptureBitmap(appContext, file, uri) }
+                .onSuccess { bitmap ->
+                    clearPendingCameraTarget()
+                    _uiState.update {
+                        it.copy(
+                            isLoadingImage = false,
+                            originalBitmap = bitmap,
+                            previewBitmap = bitmap,
+                            sourceReference = "Camera scan",
+                            infoMessage = null,
+                            errorMessage = null
+                        )
+                    }
+                    runOcrOnCurrentBitmap()
+                }
+                .onFailure { err ->
+                    clearPendingCameraTarget()
+                    _uiState.update {
+                        it.copy(
+                            isLoadingImage = false,
+                            infoMessage = null,
+                            errorMessage = err.message ?: "Could not open the captured photo."
+                        )
+                    }
+                }
+        }
+    }
+
+    fun loadImageFromUri(context: Context, uri: Uri?, sourceLabel: String) {
+        if (uri == null) {
+            _uiState.update {
+                it.copy(
+                    isLoadingImage = false,
+                    infoMessage = null,
+                    errorMessage = "No image was selected. Please pick a JPEG, PNG, or WebP image."
+                )
+            }
+            return
+        }
+
+        val appContext = context.applicationContext
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isLoadingImage = true,
                     errorMessage = null,
                     infoMessage = "Loading image...",
                     pdfUri = null,
@@ -66,10 +150,12 @@ class ScannerViewModel(
                     cropRect = CropRect()
                 )
             }
-            runCatching { ImageProcessor.decodeBitmapFromUri(context, uri) }
+            runCatching { ImageProcessor.decodeBitmapFromUri(appContext, uri) }
                 .onSuccess { bitmap ->
+                    // Show preview immediately before starting OCR
                     _uiState.update {
                         it.copy(
+                            isLoadingImage = false,
                             originalBitmap = bitmap,
                             previewBitmap = bitmap,
                             sourceReference = sourceLabel,
@@ -82,28 +168,41 @@ class ScannerViewModel(
                 .onFailure { err ->
                     _uiState.update {
                         it.copy(
+                            isLoadingImage = false,
                             infoMessage = null,
-                            errorMessage = err.message ?: "Failed to load image."
+                            errorMessage = err.message ?: "Could not open the selected image."
                         )
                     }
                 }
         }
     }
 
-    fun loadPdfFromUri(context: Context, uri: Uri, pageIndex: Int = 0) {
+    fun loadPdfFromUri(context: Context, uri: Uri?, pageIndex: Int = 0) {
+        if (uri == null) {
+            _uiState.update {
+                it.copy(
+                    isLoadingImage = false,
+                    errorMessage = "No PDF file was selected."
+                )
+            }
+            return
+        }
+        val appContext = context.applicationContext
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
+                    isLoadingImage = true,
                     errorMessage = null,
                     infoMessage = "Rendering PDF page...",
                     isCropMode = false,
                     cropRect = CropRect()
                 )
             }
-            runCatching { ImageProcessor.renderPdfPage(context, uri, pageIndex) }
+            runCatching { ImageProcessor.renderPdfPage(appContext, uri, pageIndex) }
                 .onSuccess { pdfInfo ->
                     _uiState.update {
                         it.copy(
+                            isLoadingImage = false,
                             originalBitmap = pdfInfo.bitmap,
                             previewBitmap = pdfInfo.bitmap,
                             pdfUri = pdfInfo.uri,
@@ -119,6 +218,7 @@ class ScannerViewModel(
                 .onFailure { err ->
                     _uiState.update {
                         it.copy(
+                            isLoadingImage = false,
                             infoMessage = null,
                             errorMessage = err.message ?: "Failed to open PDF file."
                         )

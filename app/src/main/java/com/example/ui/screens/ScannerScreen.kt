@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
@@ -56,6 +57,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -89,25 +91,59 @@ fun ScannerScreen(
 ) {
     val context = LocalContext.current
     val statusColors = LocalStatusColors.current
-    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+    var savedCameraFilePath by rememberSaveable { mutableStateOf<String?>(null) }
+    var savedCameraUriString by rememberSaveable { mutableStateOf<String?>(null) }
 
     val cameraLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture()
     ) { success ->
-        val uri = pendingCameraUri
-        if (success && uri != null) {
-            viewModel.loadImageFromUri(context, uri, "Camera scan")
+        if (success) {
+            val filePath = savedCameraFilePath
+            val uriStr = savedCameraUriString
+            if (filePath != null && uriStr != null) {
+                viewModel.setPendingCameraTarget(java.io.File(filePath), Uri.parse(uriStr))
+            }
+            savedCameraFilePath = null
+            savedCameraUriString = null
+            viewModel.loadCapturedCameraImage(context)
+        } else {
+            savedCameraFilePath = null
+            savedCameraUriString = null
+            viewModel.clearPendingCameraTarget()
         }
     }
 
     fun launchCameraCapture() {
-        runCatching { ImageProcessor.createCameraCaptureUri(context) }
-            .onSuccess { (_, uri) ->
-                pendingCameraUri = uri
-                cameraLauncher.launch(uri)
+        runCatching { ImageProcessor.createCameraCaptureTarget(context) }
+            .onSuccess { target ->
+                savedCameraFilePath = target.file.absolutePath
+                savedCameraUriString = target.uri.toString()
+                viewModel.setPendingCameraTarget(target.file, target.uri)
+                try {
+                    cameraLauncher.launch(target.uri)
+                } catch (_: ActivityNotFoundException) {
+                    savedCameraFilePath = null
+                    savedCameraUriString = null
+                    viewModel.clearPendingCameraTarget()
+                    viewModel.setPermissionError(
+                        "No camera app found on this device. You can choose an image from Gallery instead."
+                    )
+                } catch (_: SecurityException) {
+                    savedCameraFilePath = null
+                    savedCameraUriString = null
+                    viewModel.clearPendingCameraTarget()
+                    viewModel.setPermissionError(
+                        "Camera permission denied. Please grant camera access or use Gallery."
+                    )
+                }
             }
-            .onFailure {
-                viewModel.setPermissionError("Unable to start camera on this device.")
+            .onFailure { err ->
+                savedCameraFilePath = null
+                savedCameraUriString = null
+                viewModel.clearPendingCameraTarget()
+                viewModel.setPermissionError(
+                    err.message ?: "Unable to start camera on this device."
+                )
             }
     }
 
@@ -244,7 +280,31 @@ fun ScannerScreen(
                     }
                 }
             }
-            AnimatedVisibility(visible = state.infoMessage != null && state.errorMessage == null) {
+            AnimatedVisibility(visible = state.isLoadingImage) {
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Text(
+                            text = state.infoMessage ?: "Loading image...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+            AnimatedVisibility(visible = !state.isLoadingImage && state.infoMessage != null && state.errorMessage == null) {
                 state.infoMessage?.let { msg ->
                     Surface(
                         shape = MaterialTheme.shapes.medium,
