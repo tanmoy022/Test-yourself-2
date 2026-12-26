@@ -10,6 +10,7 @@ import com.example.data.model.CropRect
 import com.example.data.model.Difficulty
 import com.example.data.model.McqDraft
 import com.example.data.ocr.ImageProcessor
+import com.example.data.ocr.OcrLanguage
 import com.example.data.ocr.OcrService
 import com.example.data.ocr.OcrTextProcessor
 import com.example.data.remote.AiGenerationOutcome
@@ -33,6 +34,14 @@ data class ScannerUiState(
     val isCropMode: Boolean = false,
     val cropRect: CropRect = CropRect(),
     val isExtractingOcr: Boolean = false,
+    val selectedOcrLanguage: OcrLanguage = OcrLanguage.BENGALI_ENGLISH,
+    val enhanceContrastForOcr: Boolean = true,
+    val ocrEngineName: String? = null,
+    val ocrLanguageLabel: String? = null,
+    val ocrConfidencePercent: Int? = null,
+    val isLowConfidence: Boolean = false,
+    val ocrWarningMessage: String? = null,
+    val isTextApproved: Boolean = false,
     val extractedText: String = "",
     val topicInput: String = "",
     val sourceReference: String = "Scanned page",
@@ -105,6 +114,12 @@ class ScannerViewModel(
                             originalBitmap = bitmap,
                             previewBitmap = bitmap,
                             sourceReference = "Camera scan",
+                            ocrEngineName = null,
+                            ocrLanguageLabel = null,
+                            ocrConfidencePercent = null,
+                            isLowConfidence = false,
+                            ocrWarningMessage = null,
+                            isTextApproved = false,
                             infoMessage = null,
                             errorMessage = null
                         )
@@ -159,6 +174,12 @@ class ScannerViewModel(
                             originalBitmap = bitmap,
                             previewBitmap = bitmap,
                             sourceReference = sourceLabel,
+                            ocrEngineName = null,
+                            ocrLanguageLabel = null,
+                            ocrConfidencePercent = null,
+                            isLowConfidence = false,
+                            ocrWarningMessage = null,
+                            isTextApproved = false,
                             infoMessage = null,
                             errorMessage = null
                         )
@@ -209,6 +230,12 @@ class ScannerViewModel(
                             pdfPageCount = pdfInfo.pageCount,
                             pdfPageIndex = pdfInfo.currentPageIndex,
                             sourceReference = "PDF page ${pdfInfo.currentPageIndex + 1} of ${pdfInfo.pageCount}",
+                            ocrEngineName = null,
+                            ocrLanguageLabel = null,
+                            ocrConfidencePercent = null,
+                            isLowConfidence = false,
+                            ocrWarningMessage = null,
+                            isTextApproved = false,
                             infoMessage = null,
                             errorMessage = null
                         )
@@ -289,6 +316,8 @@ class ScannerViewModel(
     fun clearScan() {
         _uiState.update {
             ScannerUiState(
+                selectedOcrLanguage = it.selectedOcrLanguage,
+                enhanceContrastForOcr = it.enhanceContrastForOcr,
                 reviewDrafts = it.reviewDrafts,
                 skippedInvalidCount = it.skippedInvalidCount,
                 skippedDuplicateCount = it.skippedDuplicateCount
@@ -296,35 +325,105 @@ class ScannerViewModel(
         }
     }
 
+    fun selectOcrLanguage(language: OcrLanguage) {
+        val current = _uiState.value
+        if (current.selectedOcrLanguage == language) return
+        _uiState.update {
+            it.copy(
+                selectedOcrLanguage = language,
+                isTextApproved = false,
+                errorMessage = null
+            )
+        }
+        if (current.previewBitmap != null && !current.isExtractingOcr) {
+            runOcrOnCurrentBitmap()
+        }
+    }
+
+    fun toggleEnhanceContrast() {
+        val current = _uiState.value
+        _uiState.update {
+            it.copy(
+                enhanceContrastForOcr = !it.enhanceContrastForOcr,
+                isTextApproved = false,
+                errorMessage = null
+            )
+        }
+        if (current.previewBitmap != null && !current.isExtractingOcr) {
+            runOcrOnCurrentBitmap()
+        }
+    }
+
+    fun setTextApproved(approved: Boolean) {
+        _uiState.update {
+            it.copy(
+                isTextApproved = approved,
+                errorMessage = if (approved && it.errorMessage?.contains("approve", ignoreCase = true) == true) {
+                    null
+                } else {
+                    it.errorMessage
+                }
+            )
+        }
+    }
+
     fun runOcrOnCurrentBitmap() {
-        val bitmap = _uiState.value.previewBitmap ?: return
+        val snapshot = _uiState.value
+        val bitmap = snapshot.previewBitmap ?: return
+        val selectedLanguage = snapshot.selectedOcrLanguage
+        val enhanceContrast = snapshot.enhanceContrastForOcr
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isExtractingOcr = true,
+                    isTextApproved = false,
+                    ocrWarningMessage = null,
+                    isLowConfidence = false,
+                    ocrConfidencePercent = null,
                     errorMessage = null,
-                    infoMessage = null
+                    infoMessage = "Extracting text with ${selectedLanguage.displayName}..."
                 )
             }
             try {
-                val text = ocrService.recognizeText(bitmap)
-                val stats = OcrTextProcessor.analyze(text)
+                val result = ocrService.recognize(
+                    bitmap = bitmap,
+                    language = selectedLanguage,
+                    enhanceContrast = enhanceContrast
+                )
+                val stats = OcrTextProcessor.analyze(result.text)
                 _uiState.update {
                     it.copy(
                         isExtractingOcr = false,
-                        extractedText = text,
-                        infoMessage = if (stats.isSufficientForMcq) {
-                            "Extracted ${stats.wordCount} words. Review or edit before generating MCQs."
+                        extractedText = result.text,
+                        ocrEngineName = result.engineName,
+                        ocrLanguageLabel = result.languageLabel,
+                        ocrConfidencePercent = result.confidencePercent,
+                        isLowConfidence = result.isLowConfidence,
+                        ocrWarningMessage = result.warningMessage,
+                        isTextApproved = false,
+                        infoMessage = if (stats.isSufficientForMcq && !result.isLowConfidence) {
+                            "Extracted ${stats.wordCount} words. Compare with the original image and approve before generating MCQs."
                         } else {
                             null
                         },
-                        errorMessage = if (!stats.isSufficientForMcq) stats.issueMessage else null
+                        errorMessage = if (!stats.isSufficientForMcq && result.warningMessage == null) {
+                            stats.issueMessage
+                        } else {
+                            null
+                        }
                     )
                 }
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(
                         isExtractingOcr = false,
+                        ocrEngineName = selectedLanguage.engineType.displayName,
+                        ocrLanguageLabel = selectedLanguage.displayName,
+                        ocrConfidencePercent = null,
+                        isLowConfidence = false,
+                        ocrWarningMessage = null,
+                        isTextApproved = false,
+                        infoMessage = null,
                         errorMessage = e.message ?: "Text recognition failed. Try a clearer image."
                     )
                 }
@@ -358,6 +457,14 @@ class ScannerViewModel(
         if (!stats.isSufficientForMcq) {
             _uiState.update {
                 it.copy(errorMessage = stats.issueMessage ?: "Please provide more readable text.")
+            }
+            return
+        }
+        if (!state.isTextApproved) {
+            _uiState.update {
+                it.copy(
+                    errorMessage = "Please review and approve the extracted text before generating MCQs."
+                )
             }
             return
         }

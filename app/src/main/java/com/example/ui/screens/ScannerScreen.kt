@@ -13,6 +13,9 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,10 +26,12 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.NavigateBefore
@@ -36,14 +41,19 @@ import androidx.compose.material.icons.automirrored.rounded.RotateRight
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Contrast
 import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -55,6 +65,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -67,16 +78,22 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import com.example.R
 import com.example.data.model.CropRect
 import com.example.data.ocr.ImageProcessor
+import com.example.data.ocr.OcrLanguage
 import com.example.data.ocr.OcrTextProcessor
 import com.example.ui.theme.LocalStatusColors
 import com.example.ui.viewmodel.ScannerUiState
@@ -93,6 +110,7 @@ fun ScannerScreen(
     val statusColors = LocalStatusColors.current
     var savedCameraFilePath by rememberSaveable { mutableStateOf<String?>(null) }
     var savedCameraUriString by rememberSaveable { mutableStateOf<String?>(null) }
+    var showOriginalDialog by remember { mutableStateOf(false) }
 
     val cameraLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture()
@@ -245,6 +263,17 @@ fun ScannerScreen(
             }
         }
 
+        // OCR Language & Preprocessing Controls
+        item {
+            OcrLanguageSelectorCard(
+                selectedLanguage = state.selectedOcrLanguage,
+                enhanceContrast = state.enhanceContrastForOcr,
+                isExtracting = state.isExtractingOcr,
+                onSelectLanguage = { viewModel.selectOcrLanguage(it) },
+                onToggleContrast = { viewModel.toggleEnhanceContrast() }
+            )
+        }
+
         // Feedback Banner
         item {
             AnimatedVisibility(visible = state.errorMessage != null) {
@@ -340,6 +369,7 @@ fun ScannerScreen(
                     onApplyCrop = { viewModel.applyCrop() },
                     onReset = { viewModel.resetImage() },
                     onReExtract = { viewModel.runOcrOnCurrentBitmap() },
+                    onCompareOriginal = { showOriginalDialog = true },
                     onPreviousPdfPage = {
                         state.pdfUri?.let { uri ->
                             viewModel.loadPdfFromUri(context, uri, (state.pdfPageIndex - 1).coerceAtLeast(0))
@@ -436,6 +466,54 @@ fun ScannerScreen(
                         }
                     }
 
+                    if (state.ocrEngineName != null || state.ocrConfidencePercent != null) {
+                        val metaParts = buildList {
+                            state.ocrEngineName?.let { add(it) }
+                            state.ocrLanguageLabel?.let { add(it) }
+                            state.ocrConfidencePercent?.let { add("Confidence: $it%") }
+                        }
+                        Text(
+                            text = metaParts.joinToString(" · "),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (state.isLowConfidence) {
+                                statusColors.warning
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.testTag("scanner_ocr_metadata")
+                        )
+                    }
+
+                    if (state.ocrWarningMessage != null) {
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = statusColors.warningContainer,
+                            border = BorderStroke(1.dp, statusColors.warning.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("scanner_ocr_warning_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.WarningAmber,
+                                    contentDescription = "Low confidence warning",
+                                    tint = statusColors.warning,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = state.ocrWarningMessage,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = statusColors.warning,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+
                     OutlinedTextField(
                         value = state.extractedText,
                         onValueChange = { viewModel.updateExtractedText(it) },
@@ -480,9 +558,53 @@ fun ScannerScreen(
                         )
                     }
 
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(
+                            1.dp,
+                            if (state.isTextApproved) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+                            } else {
+                                MaterialTheme.colorScheme.outlineVariant
+                            }
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clickable(
+                                role = Role.Checkbox,
+                                enabled = !state.isExtractingOcr && !state.isGeneratingMcqs
+                            ) {
+                                viewModel.setTextApproved(!state.isTextApproved)
+                            }
+                            .testTag("scanner_approve_text_checkbox")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Checkbox(
+                                checked = state.isTextApproved,
+                                onCheckedChange = { viewModel.setTextApproved(it) },
+                                enabled = !state.isExtractingOcr && !state.isGeneratingMcqs
+                            )
+                            Text(
+                                text = "I reviewed and approve this extracted text",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
                     Button(
                         onClick = { viewModel.generateMcqs(onNavigateToReview) },
-                        enabled = !state.isGeneratingMcqs && !state.isExtractingOcr && textStats.isSufficientForMcq,
+                        enabled = !state.isGeneratingMcqs &&
+                            !state.isExtractingOcr &&
+                            textStats.isSufficientForMcq &&
+                            state.isTextApproved,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(52.dp)
@@ -521,6 +643,191 @@ fun ScannerScreen(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    if (showOriginalDialog) {
+        val original = state.originalBitmap ?: state.previewBitmap
+        if (original != null) {
+            OriginalImageCompareDialog(
+                bitmap = original,
+                onDismiss = { showOriginalDialog = false }
+            )
+        } else {
+            showOriginalDialog = false
+        }
+    }
+}
+
+@Composable
+private fun OcrLanguageSelectorCard(
+    selectedLanguage: OcrLanguage,
+    enhanceContrast: Boolean,
+    isExtracting: Boolean,
+    onSelectLanguage: (OcrLanguage) -> Unit,
+    onToggleContrast: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "OCR Language & Engine",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                FilterChip(
+                    selected = enhanceContrast,
+                    enabled = !isExtracting,
+                    onClick = onToggleContrast,
+                    label = { Text("Contrast", maxLines = 1) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Contrast,
+                            contentDescription = "Toggle contrast enhancement",
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    modifier = Modifier.testTag("ocr_contrast_toggle")
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OcrLanguage.entries.forEach { lang ->
+                    FilterChip(
+                        selected = selectedLanguage == lang,
+                        enabled = !isExtracting,
+                        onClick = { onSelectLanguage(lang) },
+                        label = { Text(lang.shortLabel, maxLines = 1) },
+                        modifier = Modifier.testTag("ocr_lang_${lang.id}")
+                    )
+                }
+            }
+
+            Text(
+                text = "Tesseract bundles Bengali & English offline. ML Kit supports English (Latin) only.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun OriginalImageCompareDialog(
+    bitmap: Bitmap,
+    onDismiss: () -> Unit
+) {
+    val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offsetX by remember { mutableFloatStateOf(0f) }
+    var offsetY by remember { mutableFloatStateOf(0f) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = Color.Black
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Original Page (${bitmap.width}×${bitmap.height})",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = Color.White
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (scale > 1.05f) {
+                            TextButton(
+                                onClick = {
+                                    scale = 1f
+                                    offsetX = 0f
+                                    offsetY = 0f
+                                }
+                            ) {
+                                Text("Reset Zoom", color = Color.White)
+                            }
+                        }
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier.testTag("scanner_close_compare_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = stringResource(R.string.cd_close),
+                                tint = Color.White
+                            )
+                        }
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .pointerInput(Unit) {
+                            detectTransformGestures { _, pan, zoom, _ ->
+                                val newScale = (scale * zoom).coerceIn(1f, 5f)
+                                scale = newScale
+                                if (newScale > 1f) {
+                                    offsetX += pan.x
+                                    offsetY += pan.y
+                                } else {
+                                    offsetX = 0f
+                                    offsetY = 0f
+                                }
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Image(
+                        bitmap = imageBitmap,
+                        contentDescription = "Original scanned page for comparison",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer(
+                                scaleX = scale,
+                                scaleY = scale,
+                                translationX = offsetX,
+                                translationY = offsetY
+                            )
+                    )
+                }
+
+                Text(
+                    text = "Pinch to zoom and pan to compare extracted text against the original page.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White.copy(alpha = 0.72f),
+                    modifier = Modifier
+                        .padding(16.dp)
+                        .align(Alignment.CenterHorizontally)
+                )
             }
         }
     }
@@ -596,6 +903,7 @@ private fun ScanPreviewCard(
     onApplyCrop: () -> Unit,
     onReset: () -> Unit,
     onReExtract: () -> Unit,
+    onCompareOriginal: () -> Unit,
     onPreviousPdfPage: () -> Unit,
     onNextPdfPage: () -> Unit,
     onClearScan: () -> Unit
@@ -629,8 +937,25 @@ private fun ScanPreviewCard(
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSurface
                 )
-                TextButton(onClick = onClearScan) {
-                    Text("Remove")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    TextButton(
+                        onClick = onCompareOriginal,
+                        modifier = Modifier.testTag("scanner_compare_original_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ZoomIn,
+                            contentDescription = "Compare original image",
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Original")
+                    }
+                    TextButton(onClick = onClearScan) {
+                        Text("Remove")
+                    }
                 }
             }
 

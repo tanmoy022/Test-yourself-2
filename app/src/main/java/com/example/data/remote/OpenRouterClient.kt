@@ -244,9 +244,10 @@ STRICT RULES:
    - "source": "$sourceHint".
 3. Preserve exact names, dates, numbers, statistics, formulas, and definitions from the source text.
 4. Do NOT invent outside facts unsupported by the source text.
-5. Do NOT create duplicate or repetitive questions.
-6. Generate a reasonable number of questions proportional to the useful content (typically 3 to 12 questions for one page).
-7. If the source text is too unclear, corrupted, or lacks factual content for reliable MCQs, return:
+5. If the SOURCE TEXT is written in Bengali (বাংলা), write the question, all four options, and the explanation in clear Bengali while preserving original names, dates, numbers, and technical terms. If mixed Bengali and English, keep the primary language consistent.
+6. Do NOT create duplicate or repetitive questions.
+7. Generate a reasonable number of questions proportional to the useful content (typically 3 to 12 questions for one page).
+8. If the source text is too unclear, corrupted, or lacks factual content for reliable MCQs, return:
    {"questions": [], "insufficientTextReason": "Clear explanation why"}
 
 $topicHint

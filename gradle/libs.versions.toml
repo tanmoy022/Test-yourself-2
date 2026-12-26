@@ -44,6 +44,7 @@ mlkitTextRecognition = "16.0.1"
 coroutinesPlayServices = "1.10.2"
 exifinterface = "1.4.1"
 mockwebserver = "4.10.0"
+tesseract4android = "4.9.0"
 
 
 [libraries]
@@ -102,6 +103,7 @@ mlkit-text-recognition = { group = "com.google.mlkit", name = "text-recognition"
 kotlinx-coroutines-play-services = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-play-services", version.ref = "coroutinesPlayServices" }
 androidx-exifinterface = { group = "androidx.exifinterface", name = "exifinterface", version.ref = "exifinterface" }
 mockwebserver = { group = "com.squareup.okhttp3", name = "mockwebserver", version.ref = "mockwebserver" }
+tesseract4android = { group = "cz.adaptech.tesseract4android", name = "tesseract4android", version.ref = "tesseract4android" }
 
 
 [plugins]

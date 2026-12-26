@@ -3,6 +3,7 @@ package com.example.data.ocr
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.Matrix
@@ -39,7 +40,12 @@ class ImageLoadException(message: String, cause: Throwable? = null) : Exception(
 
 object ImageProcessor {
 
-    private const val MAX_DIMENSION = 2048
+    /**
+     * Preserves full-page resolution up to 3200px on the longest edge so small printed
+     * fonts and fine Bengali matras/conjuncts stay sharp for OCR.
+     */
+    const val OCR_MAX_DIMENSION = 3200
+    private const val MAX_DIMENSION = OCR_MAX_DIMENSION
     private const val SCANS_DIR_NAME = "scans"
     private const val STALE_CACHE_MS = 24L * 60L * 60L * 1000L
     private const val COPY_BUFFER_SIZE = 16 * 1024
@@ -423,6 +429,60 @@ object ImageProcessor {
         return Bitmap.createBitmap(source, left, top, width, height)
     }
 
+    /**
+     * Ensures a bitmap is stored in software ARGB_8888 format so native OCR engines
+     * (Tesseract Pix conversion and ML Kit InputImage) can read pixels safely.
+     */
+    fun ensureSoftwareArgbBitmap(source: Bitmap): Bitmap {
+        val needsSoftwareCopy =
+            source.config != Bitmap.Config.ARGB_8888 ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                    source.config == Bitmap.Config.HARDWARE)
+        if (!needsSoftwareCopy) return source
+
+        val copied = runCatching { source.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+        if (copied != null) return copied
+
+        val target = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
+        Canvas(target).drawBitmap(source, 0f, 0f, null)
+        return target
+    }
+
+    /**
+     * Produces a separate OCR-optimized grayscale bitmap with gentle contrast enhancement
+     * to suppress paper shadows/tints without damaging thin Bengali matras or punctuations.
+     * Never mutates the input bitmap so the original color preview remains untouched.
+     */
+    fun enhanceBitmapForOcr(source: Bitmap): Bitmap {
+        val softwareSource = ensureSoftwareArgbBitmap(source)
+        val width = softwareSource.width.coerceAtLeast(1)
+        val height = softwareSource.height.coerceAtLeast(1)
+        val output = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        try {
+            val row = IntArray(width)
+            for (y in 0 until height) {
+                softwareSource.getPixels(row, 0, width, 0, y, width, 1)
+                for (x in 0 until width) {
+                    val pixel = row[x]
+                    val a = (pixel ushr 24) and 0xFF
+                    val r = (pixel ushr 16) and 0xFF
+                    val g = (pixel ushr 8) and 0xFF
+                    val b = pixel and 0xFF
+                    // Standard BT.601 luminance grayscale + gentle contrast boost (1.30x - 30)
+                    val lum = (299 * r + 587 * g + 114 * b) / 1000
+                    val adjusted = ((lum * 130) / 100 - 30).coerceIn(0, 255)
+                    row[x] = (a shl 24) or (adjusted shl 16) or (adjusted shl 8) or adjusted
+                }
+                output.setPixels(row, 0, width, 0, y, width, 1)
+            }
+            return output
+        } finally {
+            if (softwareSource !== source && !softwareSource.isRecycled) {
+                runCatching { softwareSource.recycle() }
+            }
+        }
+    }
+
     suspend fun renderPdfPage(
         context: Context,
         uri: Uri,
@@ -450,8 +510,8 @@ object ImageProcessor {
                 }
                 val safeIndex = pageIndex.coerceIn(0, renderer.pageCount - 1)
                 renderer.openPage(safeIndex).use { page ->
-                    val scale = (MAX_DIMENSION.toFloat() / max(page.width, page.height).coerceAtLeast(1))
-                        .coerceIn(1f, 3f)
+                    val scale = (OCR_MAX_DIMENSION.toFloat() / max(page.width, page.height).coerceAtLeast(1))
+                        .coerceIn(1f, 4f)
                     val targetWidth = (page.width * scale).roundToInt().coerceAtLeast(1)
                     val targetHeight = (page.height * scale).roundToInt().coerceAtLeast(1)
                     val bitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)

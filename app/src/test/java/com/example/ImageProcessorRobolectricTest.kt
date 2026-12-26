@@ -10,6 +10,8 @@ import com.example.data.local.db.AppDatabase
 import com.example.data.model.CropRect
 import com.example.data.ocr.ImageLoadException
 import com.example.data.ocr.ImageProcessor
+import com.example.data.ocr.OcrExtractionResult
+import com.example.data.ocr.OcrLanguage
 import com.example.data.ocr.OcrService
 import com.example.data.remote.AiGenerationOutcome
 import com.example.data.remote.AiQuestionClient
@@ -26,7 +28,9 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -172,17 +176,58 @@ class ImageProcessorRobolectricTest {
     }
 
     @Test
-    fun scannerViewModel_showsPreviewBeforeOcrCompletesAndHandlesErrors() = runTest {
+    fun enhanceBitmapForOcr_createsGrayscaleCopyWithoutMutatingOriginal() {
+        assertTrue(ImageProcessor.OCR_MAX_DIMENSION >= 3000)
+
+        val source = Bitmap.createBitmap(64, 48, Bitmap.Config.ARGB_8888)
+        source.eraseColor(Color.rgb(210, 195, 160)) // tinted warm paper color
+        val originalPixel = source.getPixel(10, 10)
+
+        val enhanced = ImageProcessor.enhanceBitmapForOcr(source)
+        assertNotSame(source, enhanced)
+        assertEquals(64, enhanced.width)
+        assertEquals(48, enhanced.height)
+        assertEquals(Bitmap.Config.ARGB_8888, enhanced.config)
+        // Original preview pixel remains untouched
+        assertEquals(originalPixel, source.getPixel(10, 10))
+        // Enhanced output is grayscale (R == G == B)
+        val p = enhanced.getPixel(10, 10)
+        assertEquals(Color.red(p), Color.green(p))
+        assertEquals(Color.green(p), Color.blue(p))
+    }
+
+    @Test
+    fun scannerViewModel_showsPreviewBeforeOcrCompletesAndEnforcesApprovalGate() = runTest {
         val testDispatcher = StandardTestDispatcher(testScheduler)
         Dispatchers.setMain(testDispatcher)
         val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries()
             .build()
         try {
-            val ocrGate = CompletableDeferred<String>()
+            val ocrGate = CompletableDeferred<OcrExtractionResult>()
+            val seenLanguages = mutableListOf<OcrLanguage>()
             val fakeOcr = object : OcrService {
-                override suspend fun recognizeText(bitmap: Bitmap): String = ocrGate.await()
+                override suspend fun recognize(
+                    bitmap: Bitmap,
+                    language: OcrLanguage,
+                    enhanceContrast: Boolean
+                ): OcrExtractionResult {
+                    seenLanguages.add(language)
+                    return if (seenLanguages.size == 1) {
+                        ocrGate.await()
+                    } else {
+                        OcrExtractionResult(
+                            text = "বাংলাদেশের রাজধানী ঢাকা। এটি একটি গুরুত্বপূর্ণ শিক্ষা ও বাণিজ্য কেন্দ্র এবং বহু ঐতিহাসিক স্থাপনা রয়েছে।",
+                            engineName = "Tesseract 4 LSTM (Offline)",
+                            languageLabel = language.displayName,
+                            confidencePercent = 82,
+                            isLowConfidence = false,
+                            warningMessage = null
+                        )
+                    }
+                }
             }
+            var aiCallCount = 0
             val fakeAi = object : AiQuestionClient {
                 override val endpointHost: String = "test"
                 override suspend fun generateMcqs(
@@ -190,7 +235,10 @@ class ImageProcessorRobolectricTest {
                     topic: String,
                     sourceReference: String,
                     existingHashes: Set<String>
-                ): AiGenerationOutcome = AiGenerationOutcome.Error("unused")
+                ): AiGenerationOutcome {
+                    aiCallCount++
+                    return AiGenerationOutcome.Success(emptyList(), 0, 0)
+                }
                 override suspend fun regenerateSingleMcq(
                     sourceText: String,
                     topic: String,
@@ -222,10 +270,49 @@ class ImageProcessorRobolectricTest {
             assertTrue("OCR should be in progress after preview appears", vm.uiState.value.isExtractingOcr)
             assertNull(vm.uiState.value.errorMessage)
 
-            ocrGate.complete("Water boils at 100 degrees Celsius at standard atmospheric pressure.")
+            ocrGate.complete(
+                OcrExtractionResult(
+                    text = "Water boils at 100 degrees Celsius at standard atmospheric pressure.",
+                    engineName = "Tesseract 4 LSTM (Offline)",
+                    languageLabel = "Bengali + English",
+                    confidencePercent = 48,
+                    isLowConfidence = true,
+                    warningMessage = "Low OCR confidence (48%). Please compare closely with the original image."
+                )
+            )
             advanceUntilIdle()
-            assertTrue(!vm.uiState.value.isExtractingOcr)
+            assertFalse(vm.uiState.value.isExtractingOcr)
             assertTrue(vm.uiState.value.extractedText.contains("100 degrees Celsius"))
+            assertTrue(vm.uiState.value.isLowConfidence)
+            assertEquals(48, vm.uiState.value.ocrConfidencePercent)
+            assertNotNull(vm.uiState.value.ocrWarningMessage)
+            assertFalse("Approval must default to false after OCR", vm.uiState.value.isTextApproved)
+
+            // Must block AI generation until user explicitly approves extracted text
+            var navigated = false
+            vm.generateMcqs { navigated = true }
+            advanceUntilIdle()
+            assertEquals(0, aiCallCount)
+            assertFalse(navigated)
+            assertTrue(vm.uiState.value.errorMessage?.contains("approve", ignoreCase = true) == true)
+
+            // Approve and verify AI generation now proceeds
+            vm.setTextApproved(true)
+            vm.generateMcqs { navigated = true }
+            repeat(60) {
+                advanceUntilIdle()
+                if (aiCallCount >= 1 && navigated) return@repeat
+                Thread.sleep(20)
+            }
+            assertEquals(1, aiCallCount)
+            assertTrue(navigated)
+
+            // Switching language re-runs OCR and resets text approval
+            vm.selectOcrLanguage(OcrLanguage.BENGALI)
+            advanceUntilIdle()
+            assertEquals(OcrLanguage.BENGALI, seenLanguages.last())
+            assertFalse("Approval must reset after switching language and re-running OCR", vm.uiState.value.isTextApproved)
+            assertTrue(vm.uiState.value.extractedText.contains("বাংলাদেশের"))
         } finally {
             db.close()
             Dispatchers.resetMain()

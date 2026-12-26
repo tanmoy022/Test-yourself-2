@@ -3,7 +3,7 @@ package com.example
 import android.content.Context
 import com.example.data.local.db.AppDatabase
 import com.example.data.local.prefs.UserPreferencesDataStore
-import com.example.data.ocr.MlKitOcrService
+import com.example.data.ocr.CompositeOcrService
 import com.example.data.ocr.OcrService
 import com.example.data.remote.AiQuestionClient
 import com.example.data.remote.OpenRouterClient
@@ -27,6 +27,6 @@ class AppContainer(context: Context) {
         SettingsRepository(preferences, database.examSettingsDao())
     }
 
-    val ocrService: OcrService by lazy { MlKitOcrService() }
+    val ocrService: OcrService by lazy { CompositeOcrService(appContext) }
     val aiClient: AiQuestionClient by lazy { OpenRouterClient() }
 }
